@@ -16,7 +16,7 @@ PIR_PIN      = 27 # GPIO27 (chân vật lý 13)
 REED_PIN     = 17 # GPIO17 (chân vật lý 11)
 
 SERVO_PIN    = 18      # SG90 - dây tín hiệu vào GPIO18 (chân vật lý 12)
-# Phòng khách KHÔNG có còi: báo động gas/cháy kêu bằng còi ở bếp và phòng ngủ (node ESP32).
+# Phòng khách KHÔNG có còi: báo động gas/cháy chỉ có còi ở phòng ngủ (GPIO45), bếp nhấp nháy đèn đỏ (GPIO36).
 
 FAN_INA_PIN  = 23   # GPIO23 (chân vật lý 16)
 FAN_INB_PIN  = 19   # GPIO19 (chân vật lý 35) - PWM PHẦN CỨNG PWM0_CHAN3 của chip RP1 (trước đây GPIO24 chân 18)
@@ -28,8 +28,11 @@ FAN_SPEED    = 80
 # Mức 3 = 80% đúng bằng tốc độ cũ; chế độ AUTO luôn chạy mức FAN_AUTO_LEVEL.
 FAN_LEVEL_DUTY = (0, 50, 65, 80)
 FAN_AUTO_LEVEL = 3
-# Nút quạt xanh (giống bedroom): nhấn 1/2/3 lần liên tiếp = mức 1/2/3; nhả tay quá FAN_TAP_GAP_SEC thì chốt.
-# Đang chạy tay mà nhấn 1 lần = tắt. Nhấn > 3 lần = bỏ qua. Giữ 2 s = về AUTO.
+# Nút quạt xanh (giống bedroom): nhấn N lần liên tiếp = mức N (1..3); nhả tay quá FAN_TAP_GAP_SEC thì chốt.
+# Đổi mức khi quạt đang chạy: tăng/giảm TỪ TỪ từ tốc độ hiện tại (giống đổi mức từ app), không tắt giữa chừng.
+# Nhấn đúng số lần của mức đang chạy = tắt; đang mức 3 nhấn 1 lần = tắt.
+# AUTO + quạt đang chạy: nhấn lần đầu tắt NGAY và chuyển MANUAL.
+# Nhấn > 3 lần = bỏ qua. Giữ 2 s = về AUTO.
 FAN_TAP_GAP_SEC = 0.5
 
 LED_PIN      = 22   # GPIO22 (chân vật lý 15)
@@ -174,6 +177,7 @@ _pre_alarm_snapshot = None
 _last_alarm_key = None
 _last_btn_ts = 0.0
 _btn_thread = None
+_last_led_why = None   # lý do đèn AUTO đang không bật (in log khi đổi)
 
 # Khoá servo: tránh nhiều luồng cùng điều khiển servo một lúc
 _servo_lock = threading.Lock()
@@ -272,8 +276,9 @@ def _fan_ramp(start, target):
 
 _fan_lock = threading.RLock() # tránh nhiều luồng cùng bật/tắt quạt một lúc
 
-def fan_set_level(level: int):
-    """Đặt mức quạt 0..3 (0 = tắt). Đổi mức khi đang chạy thì chuyển mượt từ duty hiện tại."""
+def fan_set_level(level: int, start_duty: float | None = None):
+    """Đặt mức quạt 0..3 (0 = tắt). Đổi mức khi đang chạy thì chuyển mượt từ duty hiện tại.
+    start_duty: duty bắt đầu ramp (dùng khi vừa tắt quạt < 1 s, cánh quạt còn đang quay theo quán tính)."""
     global _fan_ramp_thread, _fan_duty
     level = max(0, min(3, int(level)))
     with _fan_lock:
@@ -287,7 +292,7 @@ def fan_set_level(level: int):
             _fan_ramp_thread.join()
         GPIO.output(FAN_INA_PIN, GPIO.LOW)
         _fan_ramp_stop.clear()
-        start = _fan_duty if state["fan"] else 0.0
+        start = _fan_duty if state["fan"] else (start_duty or 0.0)
         _fan_ramp_thread = threading.Thread(target=_fan_ramp, args=(start, FAN_LEVEL_DUTY[level]),
                                             daemon=True)
         _fan_ramp_thread.start()
@@ -393,7 +398,7 @@ def set_auto(source: str = "app"):
 # SERVO SG90 - KHOÁ CỬA
 # ==========================================
 def limit_servo_angle(angle):
-    return max(0, min(180, angle))
+    return max(3.5, min(180, angle))
 
 
 def _angle_to_duty(angle: float) -> float:
@@ -739,6 +744,8 @@ def _button_loop():
     buttons = {"led": _Button(BTN_LED_SIG2), "fan": _Button(BTN_FAN_SIG2)}
     fan_taps = 0              # số lần nhấn ngắn nút xanh trong chuỗi hiện tại
     last_fan_release = 0.0
+    fan_stopped_on_tap = False   # AUTO: lần nhấn đầu của chuỗi đã tắt quạt ngay (quạt đang chạy)
+    duty_before_stop = 0.0       # duty lúc tắt ngay -> nhấn thêm thì chạy tiếp từ đây, không từ 0
 
     while not _stop_flag:
         now = time.time()
@@ -752,6 +759,7 @@ def _button_loop():
             if state["fire_gas_alarm"]:
                 if dev == "fan":
                     fan_taps = 0
+                    fan_stopped_on_tap = False
                 print(f"[BTN] Đang báo cháy/gas, bỏ qua nút {dev}.")
                 continue
 
@@ -763,7 +771,18 @@ def _button_loop():
                 print(f"[BTN] led -> {'ON' if new_on else 'OFF'} (MANUAL)")
                 _emit_event("device_state", {"device": "led", "on": new_on})  # đồng bộ app
             elif ev == "short":
-                # Nút xanh: chỉ đếm, chốt mức sau khi nhả tay FAN_TAP_GAP_SEC (giống bedroom)
+                # AUTO + quạt ĐANG CHẠY: lần nhấn đầu tắt quạt NGAY và chuyển MANUAL.
+                # (MANUAL thì không tắt ngay: chờ đếm số lần nhấn rồi chuyển mức mượt.)
+                if fan_taps == 0 and state["fan"] and get_mode("fan") == "AUTO":
+                    duty_before_stop = _fan_duty
+                    fan_set_level(0)
+                    _btn_override["fan"] = True
+                    _last_btn_ts = now
+                    fan_stopped_on_tap = True
+                    print("[BTN] fan -> TẮT ngay (đang chạy, nhấn 1 lần) -> MANUAL")
+                    _emit_event("device_state", {"device": "fan", "on": False, "level": 0})
+                    _emit_event("fan_button", {"value": 1})
+                # Đếm số lần nhấn, chốt mức sau khi nhả tay FAN_TAP_GAP_SEC (giống bedroom)
                 fan_taps = min(fan_taps + 1, 5)
                 last_fan_release = now
             else:  # long
@@ -776,6 +795,7 @@ def _button_loop():
                     _emit_event("device_state", {"device": "led", "on": state["led"]})
                 else:
                     fan_taps = 0            # giữ nút huỷ chuỗi nhấn đang đếm
+                    fan_stopped_on_tap = False
                     _blink_button_lamps_fan()
                     _emit_event("device_state", {"device": "fan", "on": state["fan"],
                                                  "level": state["fan_level"]})
@@ -786,18 +806,26 @@ def _button_loop():
         if (fan_taps and not fan_btn.stable and not fan_btn.last_reading
                 and now - last_fan_release >= FAN_TAP_GAP_SEC):
             taps, fan_taps = fan_taps, 0
+            stopped, fan_stopped_on_tap = fan_stopped_on_tap, False
             if state["fire_gas_alarm"]:
                 pass
+            elif stopped and taps == 1:
+                pass                            # đã tắt ngay lúc nhấn, không làm gì thêm
             elif taps <= 3:
-                fan_manual = _btn_override["fan"] or _app_manual["fan"]
-                turn_off = taps == 1 and fan_manual and state["fan_level"] > 0
-                level = 0 if turn_off else taps
+                # N lần = mức N, chuyển mượt từ tốc độ đang chạy (giống app).
+                # Nhấn đúng số lần của mức đang chạy = tắt. Đang mức 3 (cao nhất) nhấn 1 lần = tắt.
+                if state["fan"] and (state["fan_level"] == taps
+                                     or (state["fan_level"] == 3 and taps == 1)):
+                    level = 0
+                else:
+                    level = taps
                 if level > 0:
                     _last_fan_level = level     # app bật lại (ON) sẽ dùng mức này
-                fan_set_level(level)
+                # Vừa tắt ngay ở lần nhấn đầu (AUTO) mà nhấn thêm: chạy tiếp từ duty cũ, không quay lại từ 0
+                fan_set_level(level, start_duty=duty_before_stop if stopped else None)
                 _btn_override["fan"] = True
                 _last_btn_ts = now
-                print(f"[BTN] fan -> mức {state['fan_level']} ({taps} lần nhấn, MANUAL)")
+                print(f"[BTN] fan -> {'TẮT' if level == 0 else f'mức {level}'} ({taps} lần nhấn, MANUAL)")
                 _emit_event("device_state", {"device": "fan", "on": state["fan"],
                                              "level": state["fan_level"]})   # đồng bộ app
                 _emit_event("fan_button", {"value": taps})                  # 1/2/3 = số lần nhấn
@@ -862,9 +890,29 @@ def _read_dht():
 # ==========================================
 # VÒNG LẶP CHÍNH CỦA PHÒNG KHÁCH
 # ==========================================
+def _led_auto_block_reason(presence: bool, lux_ok: bool):
+    """Đèn đang TẮT: trả về điều kiện nào chặn chế độ AUTO bật đèn (None = không bị chặn)."""
+    if state["led"]:
+        return None
+    if state["fire_gas_alarm"]:
+        return "đang báo gas/cháy"
+    if get_mode("led") != "AUTO":
+        return (f"đèn đang MANUAL (app={int(_app_manual['led'])}, "
+                f"nút vàng={int(_btn_override['led'])})")
+    if not presence:
+        phase = _pir.phase if _pir else "-"
+        flt = int(_pir.filtered) if _pir else 0
+        return f"chưa XÁC NHẬN có người (PIR={phase}, FLT={flt}; cần 2 xung PIR cách nhau 2-5 s)"
+    if not lux_ok:
+        return "không đọc được BH1750 (lux=None)"
+    if state["lux"] >= LUX_ON_THRESHOLD:
+        return f"còn sáng: {state['lux']} lux >= {LUX_ON_THRESHOLD:.0f}"
+    return None
+
+
 def run():
     """Gọi hàm này trong 1 thread riêng từ gateway.py."""
-    global _btn_thread, _pir_thread, _force_eval
+    global _btn_thread, _pir_thread, _force_eval, _last_led_why
 
     setup_gpio()
     _apply_door_state(GPIO.input(REED_PIN) == GPIO.HIGH)
@@ -947,6 +995,15 @@ def run():
                       and state["lux"] < LUX_ON_THRESHOLD):
                     led_on()
 
+        # Chẩn đoán: in ngay khi lý do đèn AUTO không bật thay đổi
+        led_why = _led_auto_block_reason(presence, last_lux_ok)
+        if led_why != _last_led_why:
+            _last_led_why = led_why
+            if led_why:
+                print(f"[LED AUTO] Đèn không bật vì: {led_why}")
+            elif state["led"]:
+                print("[LED AUTO] Đèn đang BẬT")
+
         # 4. Log + gửi gateway: định kỳ 2 s, hoặc ngay khi có thay đổi
         if not (sensor_due or presence_changed or force
                 or led_before != state["led"] or fan_before != state["fan"]):
@@ -967,6 +1024,7 @@ def run():
               f"PIR={pir_phase} RAW={pir_raw} FLT={pir_flt} HOT={int(temp_hot)} "
               f"bright={bright_samples}/{BRIGHT_SAMPLES_TO_TURN_OFF} "
               f"mode=led:{get_mode('led')}/fan:{get_mode('fan')} lv={state['fan_level']}"
+              + (f"  | đèn chưa bật vì: {led_why}" if led_why else "")
               )
         _emit_event("sensor_reading", {
             "ts": ts,

@@ -1003,7 +1003,7 @@ def _alarm_details():
 
 def _set_fire_gas_alarm(context: str, level: str):
     """Báo động gas/cháy.
-    - Phần cứng: MỘT mức duy nhất cho mọi level (còi bếp + còi phòng ngủ kêu mạnh nhất, quạt/đèn phòng khách bật).
+    - Phần cứng: MỘT mức duy nhất cho mọi level (bếp: đèn đỏ nhấp nháy + bật quạt/đèn; phòng ngủ: còi kêu mạnh nhất; phòng khách: bật quạt/đèn).
     - KHÔNG tự mở cửa: chỉ mở khi người dùng chọn trên app và đã qua sinh trắc học (app gửi door/set ON).
     - level (MED/MAX/RED) chỉ dùng cho thông báo trên app."""
     global _last_fb_alarm, _door_locked_before_alarm
